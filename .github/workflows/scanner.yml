@@ -1,12 +1,14 @@
 name: Irfan Pro v7.3 BTC Scanner
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: irfan-v73-scanner
+  cancel-in-progress: false
 
 jobs:
   run-scanner:
@@ -19,6 +21,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install Dependencies
         run: pip install -r requirements.txt
