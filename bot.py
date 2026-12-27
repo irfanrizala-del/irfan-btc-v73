@@ -3,26 +3,29 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timezone, timedelta
 
-# ================= CONFIG (Irfan Pro v7.3 Locked) =================
-SYMBOLS     = ["BTCUSD"]     # Aur add kar sakte hain: ["BTCUSD", "ETHUSD", "XAUTUSD"]
-TIMEFRAME   = "15m"          # "5m" ya "15m"
-TP_TYPE     = "Auto %"       # "Auto %" ya "Fixed Pts"
-TP_PCT      = 1.20           # 15m ke liye 1.20% (~600 pts) | 5m ke liye 0.40% (~200 pts)
-TP_PTS      = 600.0          # Sirf "Fixed Pts" mode ke liye
-EXIT_MODE   = "Fixed TP"     # "Fixed TP" ya "ST Trail"
-VOL_MODE    = "Prev Candle"  # "Prev Candle" ya "20 SMA"
-MIN_ADX     = 20.0           # 0.0 = Sirf Rising
-MAX_WAIT    = 5              # C1 ke baad max wait candles
+# ================= CONFIG (Irfan Pro v7.3 Multi-TF) =================
+TIMEFRAMES = ["5m", "15m"]
+TF_SEC     = {"5m": 300, "15m": 900}
 
-TAKER_RATE  = 0.00059        # 0.05% + 18% GST
-MAKER_RATE  = 0.000236       # 0.02% + 18% GST
-STATE_FILE  = "state.json"
+WATCHLIST = [
+    {"label": "BTC",    "candidates": ["BTCUSD"],                        "tp_5m": 0.40, "tp_15m": 1.20},
+    {"label": "GOLD",   "candidates": ["XAUUSD", "PAXGUSD", "XAUTUSD"],  "tp_5m": 0.30, "tp_15m": 0.60},
+    {"label": "SILVER", "candidates": ["XAGUSD", "KAGUSD", "SILVERUSD"], "tp_5m": 0.40, "tp_15m": 0.80},
+]
 
-TG_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TG_CHAT_ID  = os.getenv("TELEGRAM_CHAT_ID", "")
-IST         = timezone(timedelta(hours=5, minutes=30))
-TF_SEC      = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600}[TIMEFRAME]
-# ==================================================================
+EXIT_MODE  = "Fixed TP"     # "Fixed TP" ya "ST Trail"
+VOL_MODE   = "Prev Candle"  # "Prev Candle" ya "20 SMA"
+MIN_ADX    = 20.0           # 0.0 = Sirf Rising
+MAX_WAIT   = 5              # C1 ke baad max wait candles
+
+TAKER_RATE = 0.00059        # 0.05% + 18% GST
+MAKER_RATE = 0.000236       # 0.02% + 18% GST
+STATE_FILE = "state.json"
+
+TG_TOKEN   = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+IST        = timezone(timedelta(hours=5, minutes=30))
+# ====================================================================
 
 
 def send_tg(msg):
@@ -38,14 +41,19 @@ def send_tg(msg):
         print("TG Exception:", e)
 
 
-def fetch_candles(symbol, bars=260):
+def fetch_candles(symbol, tf, bars=260):
+    tf_sec = TF_SEC[tf]
     now = int(time.time())
-    start = now - (bars * TF_SEC)
-    r = requests.get(
-        "https://api.india.delta.exchange/v2/history/candles",
-        params={"resolution": TIMEFRAME, "symbol": symbol, "start": start, "end": now},
-        timeout=20,
-    ).json()
+    start = now - (bars * tf_sec)
+    try:
+        r = requests.get(
+            "https://api.india.delta.exchange/v2/history/candles",
+            params={"resolution": tf, "symbol": symbol, "start": start, "end": now},
+            timeout=20,
+        ).json()
+    except Exception as e:
+        print(f"{symbol} ({tf}) fetch error:", e)
+        return pd.DataFrame()
     if not r.get("success") or not r.get("result"):
         return pd.DataFrame()
     df = pd.DataFrame(r["result"])
@@ -53,7 +61,7 @@ def fetch_candles(symbol, bars=260):
         df[c] = df[c].astype(float)
     df["time"] = df["time"].astype(int)
     df = df.drop_duplicates("time").sort_values("time").reset_index(drop=True)
-    df = df[df["time"] + TF_SEC <= now - 5].reset_index(drop=True)
+    df = df[df["time"] + tf_sec <= now - 2].reset_index(drop=True)
     return df
 
 
@@ -111,7 +119,7 @@ def add_indicators(df):
     return df
 
 
-def run_v73_engine(df):
+def run_v73_engine(df, tp_pct):
     pos = 0
     ent = tp = tp_dist = act_h = act_l = None
     wait_b = wait_s = False
@@ -161,7 +169,7 @@ def run_v73_engine(df):
             if enter_now:
                 pos = new_dir
                 ent = r["close"]
-                tp_dist = ent * (TP_PCT / 100.0) if TP_TYPE == "Auto %" else TP_PTS
+                tp_dist = ent * (tp_pct / 100.0)
                 tp = ent + tp_dist if new_dir == 1 else ent - tp_dist
                 events.append({
                     "time": int(r["time"]),
@@ -204,63 +212,85 @@ def fmt_ist(ts):
 def main():
     state = load_state()
     changed = False
+    sync_lines = []
+    missing_labels = []
 
-    for sym in SYMBOLS:
-        df = fetch_candles(sym, bars=260)
-        if len(df) < 60:
-            print(f"{sym}: Not enough candles")
+    for item in WATCHLIST:
+        active_sym = None
+        cached_5m = None
+        for cand in item["candidates"]:
+            df_test = fetch_candles(cand, "5m", bars=260)
+            if len(df_test) >= 60:
+                active_sym = cand
+                cached_5m = df_test
+                break
+
+        if not active_sym:
+            missing_labels.append(item["label"])
+            print(f"{item['label']}: Symbol not found on Delta India {item['candidates']}")
             continue
 
-        df = add_indicators(df)
-        events, pos, ent, tp = run_v73_engine(df)
-        last_candle_ts = int(df.iloc[-1]["time"])
+        for tf in TIMEFRAMES:
+            tf_sec = TF_SEC[tf]
+            tp_pct = item[f"tp_{tf}"]
+            key = f"{active_sym}_{tf}"
 
-        if sym not in state:
-            state[sym] = {"last_alert_ts": last_candle_ts}
-            changed = True
-            status_line = f"Active {'BUY' if pos == 1 else 'SELL'} @ {ent:.2f}" if pos != 0 else "SCANNING"
-            send_tg(
-                f"🤖 <b>Irfan Pro v7.3 Bot Synced</b>\n"
-                f"Pair: <b>{sym} ({TIMEFRAME})</b>\n"
-                f"Mode: {EXIT_MODE} | TP: {TP_PCT}% | ADX ≥ {MIN_ADX}\n"
-                f"Status: <b>{status_line}</b>"
-            )
-            continue
+            df = cached_5m if tf == "5m" else fetch_candles(active_sym, tf, bars=260)
+            if len(df) < 60:
+                print(f"{key}: Not enough candles")
+                continue
 
-        last_sent = state[sym].get("last_alert_ts", 0)
-        new_events = [e for e in events if e["time"] > last_sent and (last_candle_ts - e["time"]) <= 3 * TF_SEC]
+            df = add_indicators(df)
+            events, pos, ent, tp = run_v73_engine(df, tp_pct)
+            last_candle_ts = int(df.iloc[-1]["time"])
 
-        for ev in new_events:
-            t_str = fmt_ist(ev["time"] + TF_SEC)
-            if ev["type"] in ("BUY", "SELL"):
-                icon = "🟢" if ev["type"] == "BUY" else "🔴"
-                tp_line = f"🎯 Target: <code>{ev['tp']:.2f}</code>\n" if EXIT_MODE == "Fixed TP" else "🎯 Mode: ST Trail\n"
-                msg = (
-                    f"{icon} <b>{ev['type']} ENTRY — {sym} ({TIMEFRAME})</b>\n"
-                    f"━━━━━━━━━━━━━━━\n"
-                    f"💰 Entry: <code>{ev['entry']:.2f}</code>\n"
-                    f"{tp_line}"
-                    f"🛡 ST SL Ref: <code>{ev['sl']:.2f}</code> (Close basis)\n"
-                    f"📊 RSI: <b>{ev['rsi']:.1f}</b> | ADX: <b>{ev['adx']:.1f} ▲</b>\n"
-                    f"🕒 {t_str}"
-                )
-            else:
-                icon = "✅" if ev["net"] >= 0 else "⚠️"
-                title = "TP HIT" if ev["type"] == "TP" else "ST EXIT"
-                msg = (
-                    f"{icon} <b>{title} ({ev['side']}) — {sym} ({TIMEFRAME})</b>\n"
-                    f"━━━━━━━━━━━━━━━\n"
-                    f"📥 Entry: <code>{ev['entry']:.2f}</code>\n"
-                    f"📤 Exit: <code>{ev['exit']:.2f}</code>\n"
-                    f"📈 Gross: <b>{ev['gross']:+.2f} pts</b>\n"
-                    f"💵 Net (Fee+GST): <b>{ev['net']:+.2f} pts</b>\n"
-                    f"🕒 {t_str}"
-                )
-            send_tg(msg)
-            state[sym]["last_alert_ts"] = ev["time"]
-            changed = True
+            if key not in state:
+                state[key] = {"last_alert_ts": last_candle_ts}
+                changed = True
+                st = f"Active {'BUY' if pos == 1 else 'SELL'} @ {ent:.2f}" if pos != 0 else "SCANNING"
+                sync_lines.append(f"• <b>{active_sym} ({tf})</b> | TP {tp_pct}% | {st}")
+                continue
 
-        print(f"{sym} | Last Candle: {fmt_ist(last_candle_ts)} | Pos: {pos} | New Alerts: {len(new_events)}")
+            last_sent = state[key].get("last_alert_ts", 0)
+            new_events = [e for e in events if e["time"] > last_sent and (last_candle_ts - e["time"]) <= 2 * tf_sec]
+
+            for ev in new_events:
+                t_str = fmt_ist(ev["time"] + tf_sec)
+                if ev["type"] in ("BUY", "SELL"):
+                    icon = "🟢" if ev["type"] == "BUY" else "🔴"
+                    tp_line = f"🎯 Target ({tp_pct}%): <code>{ev['tp']:.2f}</code>\n" if EXIT_MODE == "Fixed TP" else "🎯 Mode: ST Trail\n"
+                    msg = (
+                        f"{icon} <b>{ev['type']} ENTRY — {active_sym} ({tf})</b>\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"💰 Entry: <code>{ev['entry']:.2f}</code>\n"
+                        f"{tp_line}"
+                        f"🛡 ST SL Ref: <code>{ev['sl']:.2f}</code> (Close basis)\n"
+                        f"📊 RSI: <b>{ev['rsi']:.1f}</b> | ADX: <b>{ev['adx']:.1f} ▲</b>\n"
+                        f"🕒 {t_str}"
+                    )
+                else:
+                    icon = "✅" if ev["net"] >= 0 else "⚠️"
+                    title = "TP HIT" if ev["type"] == "TP" else "ST EXIT"
+                    msg = (
+                        f"{icon} <b>{title} ({ev['side']}) — {active_sym} ({tf})</b>\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"📥 Entry: <code>{ev['entry']:.2f}</code>\n"
+                        f"📤 Exit: <code>{ev['exit']:.2f}</code>\n"
+                        f"📈 Gross: <b>{ev['gross']:+.2f} pts</b>\n"
+                        f"💵 Net (Fee+GST): <b>{ev['net']:+.2f} pts</b>\n"
+                        f"🕒 {t_str}"
+                    )
+                send_tg(msg)
+                state[key]["last_alert_ts"] = ev["time"]
+                changed = True
+
+            print(f"{key} | Last: {fmt_ist(last_candle_ts)} | Pos: {pos} | Alerts: {len(new_events)}")
+
+    if sync_lines:
+        msg = "🤖 <b>Irfan Pro v7.3 Multi-TF Synced</b>\n━━━━━━━━━━━━━━━\n" + "\n".join(sync_lines)
+        if missing_labels:
+            msg += f"\n\n⚠️ Symbol check karein: {', '.join(missing_labels)}"
+        send_tg(msg)
 
     if changed:
         save_state(state)
