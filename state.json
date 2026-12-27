@@ -1,5 +1,23 @@
 {
   "BTCUSD": {
     "last_alert_ts": 1798337700
+  },
+  "BTCUSD_5m": {
+    "last_alert_ts": 1798353900
+  },
+  "BTCUSD_15m": {
+    "last_alert_ts": 1798353000
+  },
+  "PAXGUSD_5m": {
+    "last_alert_ts": 1798353900
+  },
+  "PAXGUSD_15m": {
+    "last_alert_ts": 1798353000
+  },
+  "SILVERUSD_5m": {
+    "last_alert_ts": 1798353900
+  },
+  "SILVERUSD_15m": {
+    "last_alert_ts": 1798353000
   }
 }
